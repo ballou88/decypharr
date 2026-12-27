@@ -1,10 +1,10 @@
 package torbox
 
 import (
-	"errors"
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,7 +51,17 @@ type Torbox struct {
 	downloadPresentCache  sync.Map
 	downloadPresentMu     sync.Mutex
 	downloadPresentLoaded bool
+
+	// stalledSince maps a torrent id to when it was first seen stalled.
+	stalledSince sync.Map
 }
+
+// stallGrace is how long a torrent may stay "stalled (no seeds)" before it
+// counts as failed. TorBox reports it seconds after an add, while it is still
+// finding peers, and such torrents can go on to complete. The limit still
+// matters: remove_stalled_after skips downloading torrents, so a dead one
+// would otherwise wait forever.
+const stallGrace = 30 * time.Minute
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, error) {
 	cfg := config.Get()
@@ -313,6 +323,20 @@ func (tb *Torbox) getTorboxStatus(status string, finished bool) types.TorrentSta
 	}
 }
 
+func isStalled(state string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(state)), "stalled")
+}
+
+// stalledFor reports how long a torrent has been stalled without a break,
+// starting the clock on the first call.
+func (tb *Torbox) stalledFor(id int) time.Duration {
+	since, seen := tb.stalledSince.LoadOrStore(id, time.Now())
+	if !seen {
+		tb.logger.Info().Int("id", id).Dur("grace", stallGrace).Msg("TorBox torrent stalled, waiting for seeds")
+	}
+	return time.Since(since.(time.Time))
+}
+
 // torrentStatus is the torrent status for a TorBox torrent. TorBox reports an
 // uncached torrent "uploading" or "completed" while it is still moving the
 // files into its own storage, before download_finished is set - and files
@@ -321,6 +345,13 @@ func (tb *Torbox) getTorboxStatus(status string, finished bool) types.TorrentSta
 // file list ("Downloading 0 files..." / "no valid download links available").
 func (tb *Torbox) torrentStatus(data *torboxInfo) types.TorrentStatus {
 	status := tb.getTorboxStatus(data.DownloadState, data.DownloadFinished)
+	if !data.DownloadFinished && isStalled(data.DownloadState) {
+		if tb.stalledFor(data.Id) < stallGrace {
+			return types.TorrentStatusDownloading
+		}
+	} else {
+		tb.stalledSince.Delete(data.Id)
+	}
 	if status == types.TorrentStatusError {
 		// Name the raw TorBox state: the caller's "has error" alone does not say
 		// which state was unmapped.
@@ -679,6 +710,7 @@ func (tb *Torbox) DeleteTorrent(torrentId string) error {
 		return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
 	}
 
+	tb.stalledSince.Delete(id)
 	tb.logger.Info().Msgf("Torrent %s deleted from Torbox", torrentId)
 	return nil
 }

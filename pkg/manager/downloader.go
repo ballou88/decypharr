@@ -556,6 +556,10 @@ func (d *Downloader) processTorrentDownload(ctx context.Context, entry *storage.
 	return nil
 }
 
+// notFoundDelays are the waits between tries for a link that 404s, about a
+// minute in all. A var so tests can shorten it.
+var notFoundDelays = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second}
+
 // resolveLinkWithRetry fetches a download link, retrying transient failures
 // (429/5xx/network) with backoff and giving up immediately on permanent ones.
 // It exists so a batch download never silently drops a file whose link fetch
@@ -563,6 +567,7 @@ func (d *Downloader) processTorrentDownload(ctx context.Context, entry *storage.
 func (d *Downloader) resolveLinkWithRetry(ctx context.Context, entry *storage.Entry, filename string) (types.DownloadLink, error) {
 	const maxAttempts = 4
 	delay := config.DefaultRetryDelay
+	notFoundTries := 0
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		dl, err := d.manager.linkService.GetLink(ctx, entry, filename)
@@ -570,6 +575,25 @@ func (d *Downloader) resolveLinkWithRetry(ctx context.Context, entry *storage.En
 			return dl, nil
 		}
 		lastErr = err
+		// A just-finished torrent can 404 for a while before its files are
+		// served, so a 404 here gets its own, longer retry window.
+		if linkErr := link.GetLinkError(err); linkErr != nil && linkErr.Code == "404" {
+			if notFoundTries == len(notFoundDelays) {
+				return types.DownloadLink{}, err
+			}
+			wait := notFoundDelays[notFoundTries]
+			notFoundTries++
+			attempt--
+			d.logger.Warn().Err(err).Str("file", filename).Dur("wait", wait).
+				Msg("link not found yet, retrying")
+			select {
+			case <-ctx.Done():
+				return types.DownloadLink{}, ctx.Err()
+			case <-time.After(wait):
+			}
+			d.manager.linkService.Forget(ctx, entry, filename)
+			continue
+		}
 		// Permanent errors won't improve with retries — surface immediately.
 		if linkErr := link.GetLinkError(err); linkErr != nil && !linkErr.IsRetryable() {
 			return types.DownloadLink{}, err

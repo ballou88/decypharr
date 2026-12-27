@@ -465,6 +465,24 @@ func (s *Service) invalidateAndRefetch(ctx context.Context, entry *storage.Entry
 	return s.fetchLink(ctx, entry, link.Filename, attempt)
 }
 
+// Forget drops the cached link for a file and its stored validation result, so
+// the next GetLink asks the provider again. Without it a failed validation is
+// returned from memory every time.
+func (s *Service) Forget(ctx context.Context, entry *storage.Entry, filename string) {
+	placement := entry.Providers[entry.ActiveProvider]
+	if placement == nil || placement.Files[filename] == nil {
+		return
+	}
+	link, err := s.fetchLink(ctx, entry, filename, MaxReinsertionAttempt)
+	if err != nil {
+		return
+	}
+	s.validated.Delete(link.DownloadLink)
+	if client, err := s.getClient(link.Debrid); err == nil {
+		_ = client.DeleteLink(link)
+	}
+}
+
 // Clear removes all validation tracking entries
 func (s *Service) Clear() {
 	s.validated.Clear()
